@@ -140,16 +140,16 @@ enum CharProp : uint8_t {
 
 namespace detail {
 
+inline constexpr char InlineDelims[] = {'*', '_', '`', '[', '<', '\\', '~'};
+
 /// 256-byte lookup table classifying all ASCII character properties.
 alignas(64) inline constexpr std::array<CharProp, 256> CharPropTable = []() {
   std::array<CharProp, 256> T{};
   // Whitespace
-  T[' '] = T[' '] | (PropWhitespace | PropCanStartBlock);
-  T['\t'] = T['\t'] | (PropWhitespace | PropCanStartBlock);
-  T['\n'] = T['\n'] | (PropWhitespace | PropNewline | PropInterruptsPara);
-  T['\r'] = T['\r'] | (PropWhitespace | PropNewline | PropInterruptsPara);
-  T['\v'] = T['\v'] | (PropWhitespace | PropCanStartBlock);
-  T['\f'] = T['\f'] | (PropWhitespace | PropCanStartBlock);
+  for (unsigned char C : {' ', '\t', '\v', '\f'})
+    T[C] = T[C] | (PropWhitespace | PropCanStartBlock);
+  for (unsigned char C : {'\n', '\r'})
+    T[C] = T[C] | (PropWhitespace | PropNewline | PropInterruptsPara);
 
   // Punctuation: '!' to '/', ':' to '@', '[' to '`', '{' to '~'
   for (unsigned C = 0; C < 256; ++C) {
@@ -160,27 +160,14 @@ alignas(64) inline constexpr std::array<CharProp, 256> CharPropTable = []() {
   }
 
   // Inline Delimiters (*, _, `, [, <, \, ~)
-  T['*'] = T['*'] | PropInlineDelim;
-  T['_'] = T['_'] | PropInlineDelim;
-  T['`'] = T['`'] | PropInlineDelim;
-  T['['] = T['['] | PropInlineDelim;
-  T['<'] = T['<'] | PropInlineDelim;
-  T['\\'] = T['\\'] | PropInlineDelim;
-  T['~'] = T['~'] | PropInlineDelim;
+  for (unsigned char C : InlineDelims)
+    T[C] = T[C] | PropInlineDelim;
 
   // Block Starters (#, >, `, ~, -, *, _, +, =, 0-9)
-  T['#'] = T['#'] | (PropCanStartBlock | PropInterruptsPara);
-  T['>'] = T['>'] | (PropCanStartBlock | PropInterruptsPara);
-  T['`'] = T['`'] | (PropCanStartBlock | PropInterruptsPara);
-  T['~'] = T['~'] | (PropCanStartBlock | PropInterruptsPara);
-  T['-'] = T['-'] | (PropCanStartBlock | PropInterruptsPara);
-  T['*'] = T['*'] | (PropCanStartBlock | PropInterruptsPara);
-  T['_'] = T['_'] | (PropCanStartBlock | PropInterruptsPara);
-  T['+'] = T['+'] | (PropCanStartBlock | PropInterruptsPara);
-  T['='] = T['='] | (PropCanStartBlock | PropInterruptsPara);
-  for (unsigned C = '0'; C <= '9'; ++C) {
+  for (unsigned char C : {'#', '>', '`', '~', '-', '*', '_', '+', '='})
     T[C] = T[C] | (PropCanStartBlock | PropInterruptsPara);
-  }
+  for (unsigned C = '0'; C <= '9'; ++C)
+    T[C] = T[C] | (PropCanStartBlock | PropInterruptsPara);
 
   return T;
 }();
@@ -188,13 +175,8 @@ alignas(64) inline constexpr std::array<CharProp, 256> CharPropTable = []() {
 /// Dedicated 256-byte inline delimiter lookup table with 1-byte entries.
 alignas(64) inline constexpr std::array<bool, 256> DelimByteTable = []() {
   std::array<bool, 256> T{};
-  T['*'] = true;
-  T['_'] = true;
-  T['`'] = true;
-  T['['] = true;
-  T['<'] = true;
-  T['\\'] = true;
-  T['~'] = true;
+  for (unsigned char C : InlineDelims)
+    T[C] = true;
   return T;
 }();
 
@@ -507,9 +489,6 @@ parseBlockQuote(StringRef Line) {
     }
   }
 
-  if (Depth == 0)
-    return std::nullopt;
-
   if (P < End && (*P == ' ' || *P == '\t'))
     ++P;
 
@@ -813,30 +792,31 @@ private:
             static_cast<uint32_t>(Text.size())};
   }
 
+  template <typename T, typename... Args>
+  LLVM_ATTRIBUTE_ALWAYS_INLINE void
+  addSideTableEntry(SmallVectorImpl<T> &Table, Kind K, Args... As) {
+    uint32_t Idx = static_cast<uint32_t>(Table.size());
+    detail::emplaceBack(Table, As...);
+    detail::emplaceBack(Doc.Entries, K, Idx);
+  }
+
   LLVM_ATTRIBUTE_ALWAYS_INLINE void addHeading(StringRef Text, uint8_t Level) {
-    uint32_t Idx = static_cast<uint32_t>(Doc.Headings.size());
-    detail::emplaceBack(Doc.Headings, makeSpan(Text), Level);
-    detail::emplaceBack(Doc.Entries, Kind::Heading, Idx);
+    addSideTableEntry(Doc.Headings, Kind::Heading, makeSpan(Text), Level);
   }
 
   LLVM_ATTRIBUTE_ALWAYS_INLINE void addCodeBlock(StringRef Code,
                                                  StringRef Language) {
-    uint32_t Idx = static_cast<uint32_t>(Doc.CodeBlocks.size());
-    detail::emplaceBack(Doc.CodeBlocks, makeSpan(Code), Language);
-    detail::emplaceBack(Doc.Entries, Kind::CodeBlock, Idx);
+    addSideTableEntry(Doc.CodeBlocks, Kind::CodeBlock, makeSpan(Code),
+                      Language);
   }
 
   LLVM_ATTRIBUTE_ALWAYS_INLINE void addListItem(StringRef Text,
                                                 ListItemFlags Flags) {
-    uint32_t Idx = static_cast<uint32_t>(Doc.ListItems.size());
-    detail::emplaceBack(Doc.ListItems, makeSpan(Text), Flags);
-    detail::emplaceBack(Doc.Entries, Kind::ListItem, Idx);
+    addSideTableEntry(Doc.ListItems, Kind::ListItem, makeSpan(Text), Flags);
   }
 
   LLVM_ATTRIBUTE_ALWAYS_INLINE void addLink(StringRef Text, StringRef Url) {
-    uint32_t Idx = static_cast<uint32_t>(Doc.Links.size());
-    detail::emplaceBack(Doc.Links, makeSpan(Text), makeSpan(Url));
-    detail::emplaceBack(Doc.Entries, Kind::Link, Idx);
+    addSideTableEntry(Doc.Links, Kind::Link, makeSpan(Text), makeSpan(Url));
   }
 
   LLVM_ATTRIBUTE_ALWAYS_INLINE void addSpanEntryDirect(Kind K, uint32_t Offset,
@@ -845,10 +825,8 @@ private:
   }
 
   LLVM_ATTRIBUTE_ALWAYS_INLINE void addSpanEntry(Kind K, StringRef Text) {
-    if (Text.empty())
-      return addSpanEntryDirect(K, 0, 0);
-    addSpanEntryDirect(K, static_cast<uint32_t>(Text.begin() - SourceBase),
-                       static_cast<uint32_t>(Text.size()));
+    Span S = makeSpan(Text);
+    addSpanEntryDirect(K, S.Offset, S.Length);
   }
 
   LLVM_ATTRIBUTE_ALWAYS_INLINE void addThematicBreak(const char *LineStart) {
@@ -1322,6 +1300,42 @@ private:
     Doc.Links.reserve(PowerOf2Ceil(BufSize / 1024));
   }
 
+  LLVM_ATTRIBUTE_ALWAYS_INLINE const char *
+  parseParagraph(const char *ParaStart, const char *ParaEnd, const char *Ptr,
+                 const char *BufEnd, size_t ParaFirstDelim) {
+    if (LLVM_UNLIKELY(Ptr < BufEnd &&
+                      (*Ptr == '=' || (*Ptr == '-' && Ptr + 1 < BufEnd &&
+                                       *(Ptr + 1) == '-')))) {
+      if (const char *AfterSetext = tryParseSetextHeading(
+              Ptr, BufEnd, ParaStart, ParaEnd, ParaFirstDelim))
+        return AfterSetext;
+    }
+
+    while (Ptr < BufEnd) {
+      if (LLVM_UNLIKELY(scanner::canInterruptParagraph(*Ptr)))
+        break;
+
+      scanner::CombinedLineResult SubScan =
+          scanner::scanLineCombined(Ptr, BufEnd);
+      if (SubScan.FirstDelim != StringRef::npos &&
+          ParaFirstDelim == StringRef::npos) {
+        ParaFirstDelim = (Ptr - ParaStart) + SubScan.FirstDelim;
+      }
+      ParaEnd = SubScan.LineEnd;
+      Ptr = SubScan.NextLine;
+    }
+
+    ParaEnd = scanner::rtrimTrailingSpaces(ParaStart, ParaEnd);
+    uint32_t ParaOffset = static_cast<uint32_t>(ParaStart - SourceBase);
+    uint32_t ParaLen = static_cast<uint32_t>(ParaEnd - ParaStart);
+    addSpanEntryDirect(Kind::Paragraph, ParaOffset, ParaLen);
+    if (ParaFirstDelim != StringRef::npos && ParaFirstDelim < ParaLen) {
+      StringRef CleanPara(ParaStart, ParaLen);
+      parseInlineElements(CleanPara, ParaFirstDelim);
+    }
+    return Ptr;
+  }
+
 public:
   Parser() = default;
 
@@ -1475,45 +1489,7 @@ public:
         }
       }
 
-      // Paragraph line
-      const char *ParaStart = Ptr;
-      const char *ParaEnd = LineEnd;
-      size_t ParaFirstDelim = LineScan.FirstDelim;
-      Ptr = NextLine;
-
-      if (LLVM_UNLIKELY(Ptr < BufEnd &&
-                        (*Ptr == '=' || (*Ptr == '-' && Ptr + 1 < BufEnd &&
-                                         *(Ptr + 1) == '-')))) {
-        if (const char *AfterSetext = tryParseSetextHeading(
-                Ptr, BufEnd, ParaStart, ParaEnd, ParaFirstDelim)) {
-          Ptr = AfterSetext;
-          SawBlankLine = false;
-          continue;
-        }
-      }
-
-      while (Ptr < BufEnd) {
-        if (LLVM_UNLIKELY(scanner::canInterruptParagraph(*Ptr)))
-          break;
-
-        scanner::CombinedLineResult SubScan =
-            scanner::scanLineCombined(Ptr, BufEnd);
-        if (SubScan.FirstDelim != StringRef::npos &&
-            ParaFirstDelim == StringRef::npos) {
-          ParaFirstDelim = (Ptr - ParaStart) + SubScan.FirstDelim;
-        }
-        ParaEnd = SubScan.LineEnd;
-        Ptr = SubScan.NextLine;
-      }
-
-      ParaEnd = scanner::rtrimTrailingSpaces(ParaStart, ParaEnd);
-      uint32_t ParaOffset = static_cast<uint32_t>(ParaStart - SourceBase);
-      uint32_t ParaLen = static_cast<uint32_t>(ParaEnd - ParaStart);
-      addSpanEntryDirect(Kind::Paragraph, ParaOffset, ParaLen);
-      if (ParaFirstDelim != StringRef::npos && ParaFirstDelim < ParaLen) {
-        StringRef CleanPara(ParaStart, ParaLen);
-        parseInlineElements(CleanPara, ParaFirstDelim);
-      }
+      Ptr = parseParagraph(Ptr, LineEnd, NextLine, BufEnd, LineScan.FirstDelim);
       SawBlankLine = false;
     }
 
