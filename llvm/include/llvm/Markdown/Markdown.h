@@ -35,6 +35,24 @@
 #include <cstring>
 #include <optional>
 
+#if defined(__has_cpp_attribute)
+#if __has_cpp_attribute(clang::musttail)
+#define LLVM_MD_MUSTTAIL [[clang::musttail]]
+#elif __has_cpp_attribute(gnu::musttail)
+#define LLVM_MD_MUSTTAIL [[gnu::musttail]]
+#endif
+#endif
+#if !defined(LLVM_MD_MUSTTAIL) && defined(__has_attribute)
+#if __has_attribute(musttail)
+#define LLVM_MD_MUSTTAIL __attribute__((musttail))
+#endif
+#endif
+#if defined(_MSC_VER) || defined(__powerpc__) || !defined(LLVM_MD_MUSTTAIL) || \
+    defined(__i386__) || defined(__sparc__)
+#undef LLVM_MD_MUSTTAIL
+#define LLVM_MD_MUSTTAIL
+#endif
+
 namespace llvm {
 namespace markdown {
 
@@ -276,17 +294,14 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE StringRef trimWhitespace(StringRef S) {
   return rtrimWhitespace(ltrimWhitespace(S));
 }
 
+/// Scans delimiters in 32-byte SIMD chunks for buffers >= Block256::Size.
+const char *scanDelimBulk(const char *P, const char *End);
+
 /// Scans delimiters directly returning pointer using fast SIMD skipping.
 LLVM_ATTRIBUTE_ALWAYS_INLINE static const char *scanDelim(const char *P,
                                                           const char *End) {
-  while (P + Block256::Size <= End) {
-    auto DelimBlock =
-        Block256::createMask(P, [](char C) { return IS_SPECIAL(C); });
-    if (LLVM_UNLIKELY(DelimBlock)) {
-      return P + DelimBlock.findFirstByte();
-    }
-    P += Block256::Size;
-  }
+  if (LLVM_UNLIKELY(P + Block256::Size <= End))
+    return scanDelimBulk(P, End);
   while (P < End && !isInlineDelim(*P))
     ++P;
   return P;
@@ -898,6 +913,318 @@ private:
     }
   }
 
+  LLVM_ATTRIBUTE_ALWAYS_INLINE void emitDirectChunk(uint32_t BaseOffset,
+                                                    size_t Start, size_t End) {
+    if (End > Start)
+      addSpanEntryDirect(Kind::Text, BaseOffset + Start, End - Start);
+  }
+
+  LLVM_ATTRIBUTE_ALWAYS_INLINE void
+  parseOrEmitNested(StringRef Inner, uint32_t Offset, uint32_t Length) {
+    size_t InnerDelim = scanner::scanPlaintext(Inner, 0);
+    if (InnerDelim >= Inner.size())
+      addSpanEntryDirect(Kind::Text, Offset, Length);
+    else
+      parseInlineElements(Inner, InnerDelim);
+  }
+
+  static void inlineDispatch(Parser *Self, const char *Data, size_t Size,
+                             uint32_t BaseOffset, size_t Pos,
+                             size_t ChunkStart) {
+    switch (Data[Pos]) {
+    case '`':
+      LLVM_MD_MUSTTAIL return inlineCode(Self, Data, Size, BaseOffset, Pos,
+                                         ChunkStart);
+    case '~':
+      LLVM_MD_MUSTTAIL return inlineStrike(Self, Data, Size, BaseOffset, Pos,
+                                           ChunkStart);
+    case '[':
+      LLVM_MD_MUSTTAIL return inlineLink(Self, Data, Size, BaseOffset, Pos,
+                                         ChunkStart);
+    case '<':
+      LLVM_MD_MUSTTAIL return inlineAutoLink(Self, Data, Size, BaseOffset, Pos,
+                                             ChunkStart);
+    case '\\':
+      LLVM_MD_MUSTTAIL return inlineEscape(Self, Data, Size, BaseOffset, Pos,
+                                           ChunkStart);
+    case '*':
+    case '_':
+      LLVM_MD_MUSTTAIL return inlineEmphasis(Self, Data, Size, BaseOffset, Pos,
+                                             ChunkStart);
+    default:
+      LLVM_MD_MUSTTAIL return inlineAdvance(Self, Data, Size, BaseOffset,
+                                            Pos + 1, ChunkStart);
+    }
+  }
+
+  static void inlineAdvance(Parser *Self, const char *Data, size_t Size,
+                            uint32_t BaseOffset, size_t Pos,
+                            size_t ChunkStart) {
+    if (Pos < Size) {
+      Pos = scanner::scanDelim(Data + Pos, Data + Size) - Data;
+      if (Pos < Size) {
+        LLVM_MD_MUSTTAIL return inlineDispatch(Self, Data, Size, BaseOffset,
+                                               Pos, ChunkStart);
+      }
+    }
+    if (ChunkStart < Size && ChunkStart > 0)
+      Self->emitDirectChunk(BaseOffset, ChunkStart, Size);
+  }
+
+  static void inlineCode(Parser *Self, const char *Data, size_t Size,
+                         uint32_t BaseOffset, size_t Pos, size_t ChunkStart) {
+    size_t BacktickCount = 1;
+    while (Pos + BacktickCount < Size && Data[Pos + BacktickCount] == '`')
+      ++BacktickCount;
+
+    size_t Scan = Pos + BacktickCount;
+    size_t MatchPos = StringRef::npos;
+
+    if (BacktickCount == 1) {
+      const char *MatchPtr = scanner::findChar(Data + Scan, Data + Size, '`');
+      if (MatchPtr < Data + Size)
+        MatchPos = MatchPtr - Data;
+    } else {
+      while (Scan + BacktickCount <= Size) {
+        const char *MatchPtr = scanner::findChar(Data + Scan, Data + Size, '`');
+        if (MatchPtr >= Data + Size)
+          break;
+        size_t FoundIdx = MatchPtr - Data;
+        size_t CloseCount = 0;
+        while (FoundIdx + CloseCount < Size &&
+               Data[FoundIdx + CloseCount] == '`')
+          ++CloseCount;
+        if (CloseCount == BacktickCount) {
+          MatchPos = FoundIdx;
+          break;
+        }
+        Scan = FoundIdx + CloseCount;
+      }
+    }
+
+    if (MatchPos != StringRef::npos) {
+      Self->emitDirectChunk(BaseOffset, ChunkStart, Pos);
+      Self->addSpanEntryDirect(Kind::Code, BaseOffset + Pos + BacktickCount,
+                               MatchPos - (Pos + BacktickCount));
+      Pos = MatchPos + BacktickCount;
+      ChunkStart = Pos;
+    } else {
+      Pos += BacktickCount;
+    }
+    LLVM_MD_MUSTTAIL return inlineAdvance(Self, Data, Size, BaseOffset, Pos,
+                                          ChunkStart);
+  }
+
+  static void inlineStrike(Parser *Self, const char *Data, size_t Size,
+                           uint32_t BaseOffset, size_t Pos, size_t ChunkStart) {
+    if (Pos + 1 < Size && Data[Pos + 1] == '~') {
+      size_t Scan = Pos + 2;
+      size_t MatchPos = StringRef::npos;
+
+      while (Scan + 1 < Size) {
+        const char *MatchPtr = scanner::findChar(Data + Scan, Data + Size, '~');
+        if (MatchPtr >= Data + Size)
+          break;
+        size_t FoundIdx = MatchPtr - Data;
+        if (FoundIdx + 1 < Size && Data[FoundIdx + 1] == '~') {
+          MatchPos = FoundIdx;
+          break;
+        }
+        Scan = FoundIdx + 1;
+      }
+
+      if (MatchPos != StringRef::npos) {
+        Self->emitDirectChunk(BaseOffset, ChunkStart, Pos);
+        StringRef InnerSpan(Data + Pos + 2, MatchPos - (Pos + 2));
+        uint32_t InnerOffset = BaseOffset + Pos + 2;
+        uint32_t InnerLength = MatchPos - (Pos + 2);
+        Self->addSpanEntryDirect(Kind::Strikethrough, InnerOffset, InnerLength);
+        Self->parseOrEmitNested(InnerSpan, InnerOffset, InnerLength);
+
+        Pos = MatchPos + 2;
+        ChunkStart = Pos;
+        LLVM_MD_MUSTTAIL return inlineAdvance(Self, Data, Size, BaseOffset, Pos,
+                                              ChunkStart);
+      }
+    }
+    LLVM_MD_MUSTTAIL return inlineAdvance(Self, Data, Size, BaseOffset, Pos + 2,
+                                          ChunkStart);
+  }
+
+  static void inlineLink(Parser *Self, const char *Data, size_t Size,
+                         uint32_t BaseOffset, size_t Pos, size_t ChunkStart) {
+    size_t Scan = Pos + 1;
+    size_t ClosingBracket = StringRef::npos;
+    while (Scan < Size) {
+      const char *MatchPtr = scanner::findChar(Data + Scan, Data + Size, ']');
+      if (MatchPtr >= Data + Size)
+        break;
+      size_t FoundIdx = MatchPtr - Data;
+      if (LLVM_UNLIKELY(FoundIdx > 0 && Data[FoundIdx - 1] == '\\')) {
+        Scan = FoundIdx + 1;
+        continue;
+      }
+      ClosingBracket = FoundIdx;
+      break;
+    }
+
+    if (ClosingBracket != StringRef::npos && ClosingBracket + 1 < Size &&
+        Data[ClosingBracket + 1] == '(') {
+      size_t ClosingParen = StringRef::npos;
+      size_t ParenScan = ClosingBracket + 2;
+      while (ParenScan < Size) {
+        const char *MatchPtr =
+            scanner::findChar(Data + ParenScan, Data + Size, ')');
+        if (MatchPtr >= Data + Size)
+          break;
+        size_t FoundIdx = MatchPtr - Data;
+        if (LLVM_UNLIKELY(FoundIdx > 0 && Data[FoundIdx - 1] == '\\')) {
+          ParenScan = FoundIdx + 1;
+          continue;
+        }
+        ClosingParen = FoundIdx;
+        break;
+      }
+
+      if (ClosingParen != StringRef::npos) {
+        Self->emitDirectChunk(BaseOffset, ChunkStart, Pos);
+        StringRef LinkText(Data + Pos + 1, ClosingBracket - (Pos + 1));
+        StringRef LinkUrl(Data + ClosingBracket + 2,
+                          ClosingParen - (ClosingBracket + 2));
+        Self->addLink(LinkText, LinkUrl);
+
+        Pos = ClosingParen + 1;
+        ChunkStart = Pos;
+        LLVM_MD_MUSTTAIL return inlineAdvance(Self, Data, Size, BaseOffset, Pos,
+                                              ChunkStart);
+      }
+    }
+    LLVM_MD_MUSTTAIL return inlineAdvance(Self, Data, Size, BaseOffset, Pos + 1,
+                                          ChunkStart);
+  }
+
+  static void inlineAutoLink(Parser *Self, const char *Data, size_t Size,
+                             uint32_t BaseOffset, size_t Pos,
+                             size_t ChunkStart) {
+    size_t Scan = Pos + 1;
+    const char *MatchPtr = scanner::findChar(Data + Scan, Data + Size, '>');
+    if (MatchPtr < Data + Size) {
+      size_t ClosingAngle = MatchPtr - Data;
+      StringRef TargetText(Data + Pos + 1, ClosingAngle - (Pos + 1));
+      if (!llvm::any_of(TargetText, scanner::isWhitespace) &&
+          (TargetText.starts_with("http://") ||
+           TargetText.starts_with("https://") ||
+           TargetText.starts_with("mailto:"))) {
+        Self->emitDirectChunk(BaseOffset, ChunkStart, Pos);
+        Self->addLink(TargetText, TargetText);
+
+        Pos = ClosingAngle + 1;
+        ChunkStart = Pos;
+        LLVM_MD_MUSTTAIL return inlineAdvance(Self, Data, Size, BaseOffset, Pos,
+                                              ChunkStart);
+      }
+    }
+    LLVM_MD_MUSTTAIL return inlineAdvance(Self, Data, Size, BaseOffset, Pos + 1,
+                                          ChunkStart);
+  }
+
+  static void inlineEscape(Parser *Self, const char *Data, size_t Size,
+                           uint32_t BaseOffset, size_t Pos, size_t ChunkStart) {
+    if (Pos + 1 < Size) {
+      Self->emitDirectChunk(BaseOffset, ChunkStart, Pos);
+      Self->addSpanEntryDirect(Kind::Text, BaseOffset + Pos + 1, 1);
+      Pos += 2;
+      ChunkStart = Pos;
+    } else {
+      ++Pos;
+    }
+    LLVM_MD_MUSTTAIL return inlineAdvance(Self, Data, Size, BaseOffset, Pos,
+                                          ChunkStart);
+  }
+
+  static void inlineEmphasis(Parser *Self, const char *Data, size_t Size,
+                             uint32_t BaseOffset, size_t Pos,
+                             size_t ChunkStart) {
+    char C = Data[Pos];
+    StringRef Text(Data, Size);
+    size_t DelimLen = 0;
+    while (Pos + DelimLen < Size && Data[Pos + DelimLen] == C)
+      ++DelimLen;
+
+    FlankingResult Flank = evaluateFlanking(Text, Pos, DelimLen, C);
+
+    if (Flank.CanOpen) {
+      size_t Scan = Pos + DelimLen;
+      size_t MatchPos = StringRef::npos;
+      size_t MatchLen = 0;
+
+      while (Scan < Size) {
+        const char *M = scanner::findChar(Data + Scan, Data + Size, C);
+        if (M >= Data + Size)
+          break;
+        size_t FoundIdx = M - Data;
+        if (FoundIdx > 0 && Data[FoundIdx - 1] == '\\') {
+          Scan = FoundIdx + 1;
+          continue;
+        }
+
+        size_t Run = 0;
+        while (FoundIdx + Run < Size && Data[FoundIdx + Run] == C)
+          ++Run;
+
+        FlankingResult CloseFlank = evaluateFlanking(Text, FoundIdx, Run, C);
+
+        if (CloseFlank.CanClose) {
+          if (DelimLen >= 3 && Run >= 3) {
+            MatchPos = FoundIdx;
+            MatchLen = 3;
+            break;
+            // FIXME: We normally mandate no else after return/break, but
+            // this actually generates significantly worse code with clang
+            // and we fail to vectorize, so leave it for now and revisit if
+            // that is addressed.
+          } else if (DelimLen == 2 && Run >= 2) {
+            MatchPos = FoundIdx;
+            MatchLen = 2;
+            break;
+          } else if (DelimLen == 1 && Run >= 1) {
+            MatchPos = FoundIdx;
+            MatchLen = 1;
+            break;
+          }
+        }
+        Scan = FoundIdx + Run;
+      }
+
+      if (MatchPos != StringRef::npos) {
+        Self->emitDirectChunk(BaseOffset, ChunkStart, Pos);
+        StringRef InnerSpan(Data + Pos + MatchLen, MatchPos - (Pos + MatchLen));
+        uint32_t InnerOffset = BaseOffset + Pos + MatchLen;
+        uint32_t InnerLength = MatchPos - (Pos + MatchLen);
+
+        if (MatchLen == 3) {
+          Self->addSpanEntryDirect(Kind::Strong, InnerOffset, InnerLength);
+          Self->addSpanEntryDirect(Kind::Emphasis, InnerOffset, InnerLength);
+          Self->addSpanEntryDirect(Kind::Text, InnerOffset, InnerLength);
+        } else if (MatchLen == 2) {
+          Self->addSpanEntryDirect(Kind::Strong, InnerOffset, InnerLength);
+          Self->parseOrEmitNested(InnerSpan, InnerOffset, InnerLength);
+        } else {
+          Self->addSpanEntryDirect(Kind::Emphasis, InnerOffset, InnerLength);
+          Self->parseOrEmitNested(InnerSpan, InnerOffset, InnerLength);
+        }
+
+        Pos = MatchPos + MatchLen;
+        ChunkStart = Pos;
+        LLVM_MD_MUSTTAIL return inlineAdvance(Self, Data, Size, BaseOffset, Pos,
+                                              ChunkStart);
+      }
+    }
+
+    LLVM_MD_MUSTTAIL return inlineAdvance(Self, Data, Size, BaseOffset,
+                                          Pos + DelimLen, ChunkStart);
+  }
+
   void parseInlineElements(StringRef Text,
                            size_t FirstDelim = StringRef::npos) {
     if (Text.empty())
@@ -910,284 +1237,7 @@ private:
       return;
 
     uint32_t BaseOffset = static_cast<uint32_t>(Text.begin() - SourceBase);
-    size_t ChunkStart = 0;
-    const char *Data = Text.begin();
-
-    auto EmitDirectChunk = [&](size_t Start, size_t End) {
-      if (End > Start)
-        addSpanEntryDirect(Kind::Text, BaseOffset + Start, End - Start);
-    };
-
-    auto ParseOrEmitNested = [&](StringRef Inner, uint32_t Offset,
-                                 uint32_t Length) {
-      size_t InnerDelim = scanner::scanPlaintext(Inner, 0);
-      if (InnerDelim >= Inner.size())
-        addSpanEntryDirect(Kind::Text, Offset, Length);
-      else
-        parseInlineElements(Inner, InnerDelim);
-    };
-
-    while (Pos < Size) {
-      char C = Data[Pos];
-
-      switch (C) {
-      case '`': {
-        size_t BacktickCount = 1;
-        while (Pos + BacktickCount < Size && Data[Pos + BacktickCount] == '`')
-          ++BacktickCount;
-
-        size_t Scan = Pos + BacktickCount;
-        size_t MatchPos = StringRef::npos;
-
-        if (BacktickCount == 1) {
-          const char *MatchPtr =
-              scanner::findChar(Data + Scan, Data + Size, '`');
-          if (MatchPtr < Data + Size)
-            MatchPos = MatchPtr - Data;
-        } else {
-          while (Scan + BacktickCount <= Size) {
-            const char *MatchPtr =
-                scanner::findChar(Data + Scan, Data + Size, '`');
-            if (MatchPtr >= Data + Size)
-              break;
-            size_t FoundIdx = MatchPtr - Data;
-            size_t CloseCount = 0;
-            while (FoundIdx + CloseCount < Size &&
-                   Data[FoundIdx + CloseCount] == '`')
-              ++CloseCount;
-            if (CloseCount == BacktickCount) {
-              MatchPos = FoundIdx;
-              break;
-            }
-            Scan = FoundIdx + CloseCount;
-          }
-        }
-
-        if (MatchPos != StringRef::npos) {
-          EmitDirectChunk(ChunkStart, Pos);
-          addSpanEntryDirect(Kind::Code, BaseOffset + Pos + BacktickCount,
-                             MatchPos - (Pos + BacktickCount));
-
-          Pos = MatchPos + BacktickCount;
-          ChunkStart = Pos;
-        } else {
-          Pos += BacktickCount;
-        }
-        break;
-      }
-
-      case '~': {
-        if (Pos + 1 < Size && Data[Pos + 1] == '~') {
-          size_t Scan = Pos + 2;
-          size_t MatchPos = StringRef::npos;
-
-          while (Scan + 1 < Size) {
-            const char *MatchPtr =
-                scanner::findChar(Data + Scan, Data + Size, '~');
-            if (MatchPtr >= Data + Size)
-              break;
-            size_t FoundIdx = MatchPtr - Data;
-            if (FoundIdx + 1 < Size && Data[FoundIdx + 1] == '~') {
-              MatchPos = FoundIdx;
-              break;
-            }
-            Scan = FoundIdx + 1;
-          }
-
-          if (MatchPos != StringRef::npos) {
-            EmitDirectChunk(ChunkStart, Pos);
-            StringRef InnerSpan = Text.slice(Pos + 2, MatchPos);
-            uint32_t InnerOffset = BaseOffset + Pos + 2;
-            uint32_t InnerLength = MatchPos - (Pos + 2);
-            addSpanEntryDirect(Kind::Strikethrough, InnerOffset, InnerLength);
-            ParseOrEmitNested(InnerSpan, InnerOffset, InnerLength);
-
-            Pos = MatchPos + 2;
-            ChunkStart = Pos;
-            break;
-          }
-        }
-        Pos += 2;
-        break;
-      }
-
-      case '[': {
-        size_t Scan = Pos + 1;
-        size_t ClosingBracket = StringRef::npos;
-        while (Scan < Size) {
-          const char *MatchPtr =
-              scanner::findChar(Data + Scan, Data + Size, ']');
-          if (MatchPtr >= Data + Size)
-            break;
-          size_t FoundIdx = MatchPtr - Data;
-          if (LLVM_UNLIKELY(FoundIdx > 0 && Data[FoundIdx - 1] == '\\')) {
-            Scan = FoundIdx + 1;
-            continue;
-          }
-          ClosingBracket = FoundIdx;
-          break;
-        }
-
-        if (ClosingBracket != StringRef::npos && ClosingBracket + 1 < Size &&
-            Data[ClosingBracket + 1] == '(') {
-          size_t ClosingParen = StringRef::npos;
-          size_t ParenScan = ClosingBracket + 2;
-          while (ParenScan < Size) {
-            const char *MatchPtr =
-                scanner::findChar(Data + ParenScan, Data + Size, ')');
-            if (MatchPtr >= Data + Size)
-              break;
-            size_t FoundIdx = MatchPtr - Data;
-            if (LLVM_UNLIKELY(FoundIdx > 0 && Data[FoundIdx - 1] == '\\')) {
-              ParenScan = FoundIdx + 1;
-              continue;
-            }
-            ClosingParen = FoundIdx;
-            break;
-          }
-
-          if (ClosingParen != StringRef::npos) {
-            EmitDirectChunk(ChunkStart, Pos);
-            StringRef LinkText = Text.slice(Pos + 1, ClosingBracket);
-            StringRef LinkUrl = Text.slice(ClosingBracket + 2, ClosingParen);
-            addLink(LinkText, LinkUrl);
-
-            Pos = ClosingParen + 1;
-            ChunkStart = Pos;
-            break;
-          }
-        }
-        ++Pos;
-        break;
-      }
-
-      case '<': {
-        size_t Scan = Pos + 1;
-        const char *MatchPtr = scanner::findChar(Data + Scan, Data + Size, '>');
-        if (MatchPtr < Data + Size) {
-          size_t ClosingAngle = MatchPtr - Data;
-          StringRef TargetText = Text.slice(Pos + 1, ClosingAngle);
-          if (!llvm::any_of(TargetText, scanner::isWhitespace) &&
-              (TargetText.starts_with("http://") ||
-               TargetText.starts_with("https://") ||
-               TargetText.starts_with("mailto:"))) {
-            EmitDirectChunk(ChunkStart, Pos);
-            addLink(TargetText, TargetText);
-
-            Pos = ClosingAngle + 1;
-            ChunkStart = Pos;
-            break;
-          }
-        }
-        ++Pos;
-        break;
-      }
-
-      case '\\': {
-        if (Pos + 1 < Size) {
-          EmitDirectChunk(ChunkStart, Pos);
-          addSpanEntryDirect(Kind::Text, BaseOffset + Pos + 1, 1);
-          Pos += 2;
-          ChunkStart = Pos;
-        } else {
-          ++Pos;
-        }
-        break;
-      }
-
-      case '*':
-      case '_': {
-        size_t DelimLen = 0;
-        while (Pos + DelimLen < Size && Data[Pos + DelimLen] == C)
-          ++DelimLen;
-
-        FlankingResult Flank = evaluateFlanking(Text, Pos, DelimLen, C);
-
-        if (Flank.CanOpen) {
-          size_t Scan = Pos + DelimLen;
-          size_t MatchPos = StringRef::npos;
-          size_t MatchLen = 0;
-
-          while (Scan < Size) {
-            const char *M = scanner::findChar(Data + Scan, Data + Size, C);
-            if (M >= Data + Size)
-              break;
-            size_t FoundIdx = M - Data;
-            if (FoundIdx > 0 && Data[FoundIdx - 1] == '\\') {
-              Scan = FoundIdx + 1;
-              continue;
-            }
-
-            size_t Run = 0;
-            while (FoundIdx + Run < Size && Data[FoundIdx + Run] == C)
-              ++Run;
-
-            FlankingResult CloseFlank =
-                evaluateFlanking(Text, FoundIdx, Run, C);
-
-            if (CloseFlank.CanClose) {
-              if (DelimLen >= 3 && Run >= 3) {
-                MatchPos = FoundIdx;
-                MatchLen = 3;
-                break;
-                // FIXME: We normally mandate no else after return/break, but
-                // this actually generates significantly worse code with clang
-                // and we fail to vectorize, so leave it for now and revisit if
-                // that is addressed.
-              } else if (DelimLen == 2 && Run >= 2) {
-                MatchPos = FoundIdx;
-                MatchLen = 2;
-                break;
-              } else if (DelimLen == 1 && Run >= 1) {
-                MatchPos = FoundIdx;
-                MatchLen = 1;
-                break;
-              }
-            }
-            Scan = FoundIdx + Run;
-          }
-
-          if (MatchPos != StringRef::npos) {
-            EmitDirectChunk(ChunkStart, Pos);
-            StringRef InnerSpan = Text.slice(Pos + MatchLen, MatchPos);
-            uint32_t InnerOffset = BaseOffset + Pos + MatchLen;
-            uint32_t InnerLength = MatchPos - (Pos + MatchLen);
-
-            if (MatchLen == 3) {
-              addSpanEntryDirect(Kind::Strong, InnerOffset, InnerLength);
-              addSpanEntryDirect(Kind::Emphasis, InnerOffset, InnerLength);
-              addSpanEntryDirect(Kind::Text, InnerOffset, InnerLength);
-            } else if (MatchLen == 2) {
-              addSpanEntryDirect(Kind::Strong, InnerOffset, InnerLength);
-              ParseOrEmitNested(InnerSpan, InnerOffset, InnerLength);
-            } else {
-              addSpanEntryDirect(Kind::Emphasis, InnerOffset, InnerLength);
-              ParseOrEmitNested(InnerSpan, InnerOffset, InnerLength);
-            }
-
-            Pos = MatchPos + MatchLen;
-            ChunkStart = Pos;
-            break;
-          }
-        }
-
-        Pos += DelimLen;
-        break;
-      }
-
-      default:
-        ++Pos;
-        break;
-      }
-
-      if (Pos < Size) {
-        Pos += scanner::scanPlaintext(Text, Pos);
-      }
-    }
-
-    if (ChunkStart < Size && ChunkStart > 0) {
-      EmitDirectChunk(ChunkStart, Size);
-    }
+    inlineDispatch(this, Text.begin(), Size, BaseOffset, Pos, 0);
   }
 
   const char *parseCodeBlock(const char *BlockStart, const char *BufEnd,
@@ -1208,7 +1258,8 @@ private:
         --LineStart;
 
       const char *Scan = scanner::findFirstNonWhitespace(LineStart, FoundFence);
-      const char *LineEnd = scanner::findNewline(FoundFence, End);
+      const char *LineEnd = scanner::findFirstNot(
+          FoundFence, End, [](char Ch) { return Ch != '\n'; });
       if (Scan == FoundFence) {
         StringRef FenceLine(FoundFence, LineEnd - FoundFence);
         if (auto ClosingFence = scanner::parseCodeFence(FenceLine)) {
@@ -1471,5 +1522,7 @@ inline Document parseMarkdown(StringRef Buffer) {
 
 } // namespace markdown
 } // namespace llvm
+
+#undef LLVM_MD_MUSTTAIL
 
 #endif // LLVM_MARKDOWN_MARKDOWN_H

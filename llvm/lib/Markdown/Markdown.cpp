@@ -17,6 +17,23 @@
 namespace llvm {
 namespace markdown {
 
+namespace scanner {
+
+const char *scanDelimBulk(const char *P, const char *End) {
+  while (P + Block256::Size <= End) {
+    auto DelimBlock =
+        Block256::createMask(P, [](char C) { return IS_SPECIAL(C); });
+    if (LLVM_UNLIKELY(DelimBlock))
+      return P + DelimBlock.findFirstByte();
+    P += Block256::Size;
+  }
+  while (P < End && !isInlineDelim(*P))
+    ++P;
+  return P;
+}
+
+} // namespace scanner
+
 void Document::print(raw_ostream &OS) const {
   if (Entries.empty()) {
     OS << "Empty Document\n";
