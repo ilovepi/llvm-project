@@ -253,6 +253,16 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE StringRef trimWhitespace(StringRef S) {
   return rtrimWhitespace(ltrimWhitespace(S));
 }
 
+/// Computes a 16-bit match mask over 16 bytes starting at \p P.
+template <typename Predicate>
+LLVM_ATTRIBUTE_ALWAYS_INLINE static uint16_t mask16(const char *__restrict P,
+                                                    Predicate Pred) {
+  uint16_t Bits = 0;
+  for (size_t Idx = 0; Idx < 16; ++Idx)
+    Bits |= static_cast<uint16_t>(static_cast<uint16_t>(Pred(P[Idx])) << Idx);
+  return Bits;
+}
+
 /// Locates character \p C in [\p P, \p End) using 32-byte SIMD chunks.
 LLVM_ATTRIBUTE_ALWAYS_INLINE static const char *
 findCharBulk(const char *P, const char *End, char C) {
@@ -268,25 +278,45 @@ findCharBulk(const char *P, const char *End, char C) {
   return P;
 }
 
+/// Locates character \p C in [\p P, \p End) where [\p P, \p BufEnd) is
+/// readable, scanning 16-byte SIMD chunks without calling memchr.
+LLVM_ATTRIBUTE_ALWAYS_INLINE static const char *
+findCharBounded(const char *P, const char *End, const char *BufEnd, char C) {
+  if (P >= End)
+    return End;
+  while (LLVM_LIKELY(P + 16 <= BufEnd)) {
+    uint16_t Mask = mask16(P, [C](char Ch) { return Ch == C; });
+    if (Mask) {
+      const char *Hit = P + llvm::countr_zero(Mask);
+      return Hit < End ? Hit : End;
+    }
+    P += 16;
+    if (P >= End)
+      return End;
+  }
+  while (P < End && *P != C)
+    ++P;
+  return P;
+}
+
 /// Scans delimiters in 32-byte SIMD chunks for buffers >= Block256::Size.
 const char *scanDelimBulk(const char *P, const char *End);
 
-/// Scans delimiters in [\p P, \p End) where [\p BufStart, \p End) is at least
-/// Block256::Size bytes, using an overlapping 32-byte read for the tail.
+/// Scans delimiters in [\p P, \p End) where [\p P, \p BufEnd) is readable,
+/// scanning 16-byte SIMD chunks.
 LLVM_ATTRIBUTE_ALWAYS_INLINE static const char *
-scanDelimInBuffer(const char *BufStart, const char *P, const char *End) {
-  if (LLVM_UNLIKELY(P + Block256::Size <= End))
-    return scanDelimBulk(P, End);
-  if (LLVM_LIKELY(static_cast<size_t>(End - BufStart) >= Block256::Size)) {
-    const char *Tail = End - Block256::Size;
-    uint32_t Skip = static_cast<uint32_t>(P - Tail);
-    uint32_t Mask =
-        Block256::createMask(Tail, [](char C) { return LLVM_MD_IS_SPECIAL(C); })
-            .toBitmask() >>
-        Skip;
-    if (Mask)
-      return P + llvm::countr_zero(Mask);
+scanDelimBounded(const char *P, const char *End, const char *BufEnd) {
+  if (P >= End)
     return End;
+  while (LLVM_LIKELY(P + 16 <= BufEnd)) {
+    uint16_t Mask = mask16(P, [](char C) { return LLVM_MD_IS_SPECIAL(C); });
+    if (Mask) {
+      const char *Hit = P + llvm::countr_zero(Mask);
+      return Hit < End ? Hit : End;
+    }
+    P += 16;
+    if (P >= End)
+      return End;
   }
   while (P < End && !isInlineDelim(*P))
     ++P;
@@ -897,11 +927,12 @@ private:
 
   LLVM_ATTRIBUTE_ALWAYS_INLINE void
   parseOrEmitNested(StringRef Inner, uint32_t Offset, uint32_t Length) {
-    size_t InnerDelim = scanner::scanPlaintext(Inner, 0);
-    if (InnerDelim >= Inner.size())
+    const char *Delim =
+        scanner::scanDelimBounded(Inner.begin(), Inner.end(), Doc.Source.end());
+    if (Delim >= Inner.end())
       addSpanEntryDirect(Kind::Text, Offset, Length);
     else
-      parseInlineElements(Inner, InnerDelim);
+      parseInlineElements(Inner, Delim - Inner.begin());
   }
 
   static void inlineDispatch(Parser *Self, const char *Data, size_t Size,
@@ -937,7 +968,9 @@ private:
                             uint32_t BaseOffset, size_t Pos,
                             size_t ChunkStart) {
     if (Pos < Size) {
-      Pos = scanner::scanDelimInBuffer(Data, Data + Pos, Data + Size) - Data;
+      Pos = scanner::scanDelimBounded(Data + Pos, Data + Size,
+                                      Self->Doc.Source.end()) -
+            Data;
       if (Pos < Size) {
         LLVM_MD_MUSTTAIL return inlineDispatch(Self, Data, Size, BaseOffset,
                                                Pos, ChunkStart);
@@ -957,12 +990,14 @@ private:
     size_t MatchPos = StringRef::npos;
 
     if (BacktickCount == 1) {
-      const char *MatchPtr = scanner::findChar(Data + Scan, Data + Size, '`');
+      const char *MatchPtr = scanner::findCharBounded(
+          Data + Scan, Data + Size, Self->Doc.Source.end(), '`');
       if (MatchPtr < Data + Size)
         MatchPos = MatchPtr - Data;
     } else {
       while (Scan + BacktickCount <= Size) {
-        const char *MatchPtr = scanner::findChar(Data + Scan, Data + Size, '`');
+        const char *MatchPtr = scanner::findCharBounded(
+            Data + Scan, Data + Size, Self->Doc.Source.end(), '`');
         if (MatchPtr >= Data + Size)
           break;
         size_t FoundIdx = MatchPtr - Data;
@@ -998,7 +1033,8 @@ private:
       size_t MatchPos = StringRef::npos;
 
       while (Scan + 1 < Size) {
-        const char *MatchPtr = scanner::findChar(Data + Scan, Data + Size, '~');
+        const char *MatchPtr = scanner::findCharBounded(
+            Data + Scan, Data + Size, Self->Doc.Source.end(), '~');
         if (MatchPtr >= Data + Size)
           break;
         size_t FoundIdx = MatchPtr - Data;
@@ -1028,10 +1064,11 @@ private:
   }
 
   LLVM_ATTRIBUTE_ALWAYS_INLINE static size_t
-  findUnescaped(const char *Data, size_t Scan, size_t Size, char Target) {
+  findUnescaped(const char *Data, size_t Scan, size_t Size, const char *BufEnd,
+                char Target) {
     while (Scan < Size) {
       const char *MatchPtr =
-          scanner::findChar(Data + Scan, Data + Size, Target);
+          scanner::findCharBounded(Data + Scan, Data + Size, BufEnd, Target);
       if (MatchPtr >= Data + Size)
         return StringRef::npos;
       size_t FoundIdx = MatchPtr - Data;
@@ -1046,11 +1083,13 @@ private:
 
   static void inlineLink(Parser *Self, const char *Data, size_t Size,
                          uint32_t BaseOffset, size_t Pos, size_t ChunkStart) {
-    size_t ClosingBracket = findUnescaped(Data, Pos + 1, Size, ']');
+    size_t ClosingBracket =
+        findUnescaped(Data, Pos + 1, Size, Self->Doc.Source.end(), ']');
 
     if (ClosingBracket != StringRef::npos && ClosingBracket + 1 < Size &&
         Data[ClosingBracket + 1] == '(') {
-      size_t ClosingParen = findUnescaped(Data, ClosingBracket + 2, Size, ')');
+      size_t ClosingParen = findUnescaped(Data, ClosingBracket + 2, Size,
+                                          Self->Doc.Source.end(), ')');
 
       if (ClosingParen != StringRef::npos) {
         Self->emitDirectChunk(BaseOffset, ChunkStart, Pos);
@@ -1073,7 +1112,8 @@ private:
                              uint32_t BaseOffset, size_t Pos,
                              size_t ChunkStart) {
     size_t Scan = Pos + 1;
-    const char *MatchPtr = scanner::findChar(Data + Scan, Data + Size, '>');
+    const char *MatchPtr = scanner::findCharBounded(
+        Data + Scan, Data + Size, Self->Doc.Source.end(), '>');
     if (MatchPtr < Data + Size) {
       size_t ClosingAngle = MatchPtr - Data;
       StringRef TargetText(Data + Pos + 1, ClosingAngle - (Pos + 1));
@@ -1125,7 +1165,8 @@ private:
       size_t MatchLen = 0;
 
       while (Scan < Size) {
-        const char *M = scanner::findChar(Data + Scan, Data + Size, C);
+        const char *M = scanner::findCharBounded(
+            Data + Scan, Data + Size, Self->Doc.Source.end(), C);
         if (M >= Data + Size)
           break;
         size_t FoundIdx = M - Data;
