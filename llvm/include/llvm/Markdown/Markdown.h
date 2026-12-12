@@ -195,13 +195,13 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE constexpr bool isWhitespace(char C) {
 // FIXME: constexpr and always inlined conditions fail to optimize correctly,
 // and prevent vectorization in hot scanning code. We can use an API like macro
 // to achieve a similar result, despite being very unsatisfactory.
-#define IS_SPECIAL(C)                                                          \
+#define LLVM_MD_IS_SPECIAL(C)                                                  \
   (((C) == '`') | ((C) == '*') | ((C) == '_') | ((C) == '[') | ((C) == '<') |  \
    ((C) == '\\') | ((C) == '~'))
 
-#define IS_SPECIAL_OR_NL(C) (IS_SPECIAL(C) | ((C) == '\n'))
+#define LLVM_MD_IS_SPECIAL_OR_NL(C) (LLVM_MD_IS_SPECIAL(C) | ((C) == '\n'))
 
-#define IS_WHITESPACE(C)                                                       \
+#define LLVM_MD_IS_WHITESPACE(C)                                               \
   ((C) == ' ' || (C) == '\t' || (C) == '\r' || (C) == '\n')
 
 /// Checks if character \p C is an inline delimiter (*, _, `, [, <, \, ~).
@@ -223,7 +223,7 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE constexpr bool canInterruptParagraph(char C) {
 LLVM_ATTRIBUTE_ALWAYS_INLINE StringRef ltrimWhitespace(StringRef S) {
   const char *P = S.begin();
   const char *End = S.end();
-  while (P < End && (IS_WHITESPACE(*P)))
+  while (P < End && (LLVM_MD_IS_WHITESPACE(*P)))
     ++P;
   return StringRef(P, End - P);
 }
@@ -240,7 +240,7 @@ rtrimTrailingSpaces(const char *P, const char *End) {
 LLVM_ATTRIBUTE_ALWAYS_INLINE StringRef rtrimWhitespace(StringRef S) {
   const char *P = S.begin();
   const char *End = S.end();
-  while (End > P && (IS_WHITESPACE(*(End - 1))))
+  while (End > P && (LLVM_MD_IS_WHITESPACE(*(End - 1))))
     --End;
   return StringRef(P, End - P);
 }
@@ -278,7 +278,7 @@ scanDelimInBuffer(const char *BufStart, const char *P, const char *End) {
     const char *Tail = End - Block256::Size;
     uint32_t Skip = static_cast<uint32_t>(P - Tail);
     uint32_t Mask =
-        Block256::createMask(Tail, [](char C) { return IS_SPECIAL(C); })
+        Block256::createMask(Tail, [](char C) { return LLVM_MD_IS_SPECIAL(C); })
             .toBitmask() >>
         Skip;
     if (Mask)
@@ -336,7 +336,7 @@ scanLineCombined(const char *LineStart, const char *BufEnd) {
   LLVM_MD_CODE_ALIGN(32)
   while (P + Block256::Size <= BufEnd) {
     uint32_t Mask =
-        Block256::createMask(P, [](char C) { return IS_SPECIAL_OR_NL(C); })
+        Block256::createMask(P, [](char C) { return LLVM_MD_IS_SPECIAL_OR_NL(C); })
             .toBitmask();
     if (LLVM_UNLIKELY(Mask)) {
       do {
@@ -365,7 +365,8 @@ scanLineCombined(const char *LineStart, const char *BufEnd) {
         FirstDelim = StringRef::npos;
       return CombinedLineResult{LineEnd, NextLine, FirstDelim};
     }
-    if (LLVM_UNLIKELY(FirstDelim == StringRef::npos && (IS_SPECIAL(C)))) {
+    if (LLVM_UNLIKELY(FirstDelim == StringRef::npos &&
+                      (LLVM_MD_IS_SPECIAL(C)))) {
       FirstDelim = P - LineStart;
     }
   }
@@ -1507,5 +1508,7 @@ inline Document parseMarkdown(StringRef Buffer) {
 
 #undef LLVM_MD_CODE_ALIGN
 #undef LLVM_MD_MUSTTAIL
+#undef LLVM_MD_IS_SPECIAL_OR_NL
+#undef LLVM_MD_IS_WHITESPACE
 
 #endif // LLVM_MARKDOWN_MARKDOWN_H

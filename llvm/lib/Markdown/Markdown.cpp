@@ -22,7 +22,7 @@ namespace scanner {
 const char *scanDelimBulk(const char *P, const char *End) {
   while (P + Block256::Size <= End) {
     uint32_t Mask =
-        Block256::createMask(P, [](char C) { return IS_SPECIAL(C); })
+        Block256::createMask(P, [](char C) { return LLVM_MD_IS_SPECIAL(C); })
             .toBitmask();
     if (LLVM_UNLIKELY(Mask))
       return P + llvm::countr_zero(Mask);
