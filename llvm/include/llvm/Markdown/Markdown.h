@@ -53,6 +53,15 @@
 #define LLVM_MD_MUSTTAIL
 #endif
 
+#if defined(__has_cpp_attribute)
+#if __has_cpp_attribute(clang::code_align)
+#define LLVM_MD_CODE_ALIGN(N) [[clang::code_align(N)]]
+#endif
+#endif
+#ifndef LLVM_MD_CODE_ALIGN
+#define LLVM_MD_CODE_ALIGN(N)
+#endif
+
 namespace llvm {
 namespace markdown {
 
@@ -212,7 +221,7 @@ alignas(64) inline constexpr std::array<bool, 256> DelimByteTable = []() {
 
 /// Returns character property flags for \p C.
 LLVM_ATTRIBUTE_ALWAYS_INLINE constexpr CharProp getCharProp(char C) {
-  return detail::CharPropTable[C];
+  return detail::CharPropTable[static_cast<uint8_t>(C)];
 }
 
 /// Checks if character \p C is an ASCII whitespace character.
@@ -329,11 +338,10 @@ struct CombinedLineResult {
 };
 
 LLVM_ATTRIBUTE_ALWAYS_INLINE
-CombinedLineResult advanceLine(const char *Ptr, const char *BufEnd,
-                               const char *LineStart, uint32_t Rem,
-                               size_t FirstDelim) {
+CombinedLineResult advanceLine(const char *Ptr, const char *LineStart,
+                               uint32_t Rem, size_t FirstDelim) {
   const char *LineEnd = Ptr + Rem;
-  const char *NextLine = (LineEnd + 1 < BufEnd) ? LineEnd + 1 : BufEnd;
+  const char *NextLine = LineEnd + 1;
   if (LineEnd > LineStart && *(LineEnd - 1) == '\r')
     --LineEnd;
   return CombinedLineResult{LineEnd, NextLine, FirstDelim};
@@ -346,6 +354,7 @@ scanLineCombined(const char *LineStart, const char *BufEnd) {
   const char *P = LineStart;
   size_t FirstDelim = StringRef::npos;
 
+  LLVM_MD_CODE_ALIGN(32)
   while (P + Block256::Size <= BufEnd) {
     auto SpecialBlock =
         Block256::createMask(P, [](char C) { return IS_SPECIAL_OR_NL(C); });
@@ -357,7 +366,7 @@ scanLineCombined(const char *LineStart, const char *BufEnd) {
           char MatchedChar = P[MatchIdx];
 
           if (MatchedChar == '\n') {
-            return advanceLine(P, BufEnd, LineStart, MatchIdx, FirstDelim);
+            return advanceLine(P, LineStart, MatchIdx, FirstDelim);
           }
 
           if (FirstDelim == StringRef::npos)
@@ -374,7 +383,7 @@ scanLineCombined(const char *LineStart, const char *BufEnd) {
     char C = *P;
     if (C == '\n') {
       const char *LineEnd = P;
-      const char *NextLine = (LineEnd + 1 < BufEnd) ? LineEnd + 1 : BufEnd;
+      const char *NextLine = LineEnd + 1;
       if (LineEnd > LineStart && *(LineEnd - 1) == '\r')
         --LineEnd;
       if (FirstDelim != StringRef::npos &&
@@ -1051,40 +1060,30 @@ private:
                                           ChunkStart);
   }
 
-  static void inlineLink(Parser *Self, const char *Data, size_t Size,
-                         uint32_t BaseOffset, size_t Pos, size_t ChunkStart) {
-    size_t Scan = Pos + 1;
-    size_t ClosingBracket = StringRef::npos;
+  LLVM_ATTRIBUTE_ALWAYS_INLINE static size_t
+  findUnescaped(const char *Data, size_t Scan, size_t Size, char Target) {
     while (Scan < Size) {
-      const char *MatchPtr = scanner::findChar(Data + Scan, Data + Size, ']');
+      const char *MatchPtr =
+          scanner::findChar(Data + Scan, Data + Size, Target);
       if (MatchPtr >= Data + Size)
-        break;
+        return StringRef::npos;
       size_t FoundIdx = MatchPtr - Data;
       if (LLVM_UNLIKELY(FoundIdx > 0 && Data[FoundIdx - 1] == '\\')) {
         Scan = FoundIdx + 1;
         continue;
       }
-      ClosingBracket = FoundIdx;
-      break;
+      return FoundIdx;
     }
+    return StringRef::npos;
+  }
+
+  static void inlineLink(Parser *Self, const char *Data, size_t Size,
+                         uint32_t BaseOffset, size_t Pos, size_t ChunkStart) {
+    size_t ClosingBracket = findUnescaped(Data, Pos + 1, Size, ']');
 
     if (ClosingBracket != StringRef::npos && ClosingBracket + 1 < Size &&
         Data[ClosingBracket + 1] == '(') {
-      size_t ClosingParen = StringRef::npos;
-      size_t ParenScan = ClosingBracket + 2;
-      while (ParenScan < Size) {
-        const char *MatchPtr =
-            scanner::findChar(Data + ParenScan, Data + Size, ')');
-        if (MatchPtr >= Data + Size)
-          break;
-        size_t FoundIdx = MatchPtr - Data;
-        if (LLVM_UNLIKELY(FoundIdx > 0 && Data[FoundIdx - 1] == '\\')) {
-          ParenScan = FoundIdx + 1;
-          continue;
-        }
-        ClosingParen = FoundIdx;
-        break;
-      }
+      size_t ClosingParen = findUnescaped(Data, ClosingBracket + 2, Size, ')');
 
       if (ClosingParen != StringRef::npos) {
         Self->emitDirectChunk(BaseOffset, ChunkStart, Pos);
@@ -1308,6 +1307,28 @@ private:
     return (LastContentEnd > Start) ? LastContentEnd : P;
   }
 
+  LLVM_ATTRIBUTE_NOINLINE const char *
+  tryParseSetextHeading(const char *Ptr, const char *BufEnd,
+                        const char *ParaStart, const char *ParaEnd,
+                        size_t ParaFirstDelim) {
+    scanner::CombinedLineResult UnderScan =
+        scanner::scanLineCombined(Ptr, BufEnd);
+    StringRef SubLine(Ptr, UnderScan.LineEnd - Ptr);
+    if (auto SetextLevel = scanner::parseSetextUnderline(SubLine)) {
+      StringRef RawTitle(ParaStart, ParaEnd - ParaStart);
+      StringRef CleanTitle = scanner::trimWhitespace(RawTitle);
+      addHeading(CleanTitle, *SetextLevel);
+      if (ParaFirstDelim != StringRef::npos) {
+        size_t TrimOffset = CleanTitle.data() - ParaStart;
+        if (ParaFirstDelim >= TrimOffset &&
+            ParaFirstDelim - TrimOffset < CleanTitle.size())
+          parseInlineElements(CleanTitle, ParaFirstDelim - TrimOffset);
+      }
+      return UnderScan.NextLine;
+    }
+    return nullptr;
+  }
+
 public:
   Parser() = default;
 
@@ -1374,8 +1395,7 @@ public:
         case '#': {
           if (auto Heading = scanner::parseHeading(CurLine)) {
             addHeading(Heading->Content, Heading->Level);
-            parseInlineIfPresent(Heading->Content, LineStart,
-                                 LineScan.FirstDelim);
+            parseInlineIfPresent(Heading->Content, Ptr, LineScan.FirstDelim);
             SawBlankLine = false;
             Ptr = NextLine;
             continue;
@@ -1398,8 +1418,7 @@ public:
             for (unsigned D = 0; D < Quote->Depth; ++D) {
               addSpanEntry(Kind::BlockQuote, Quote->Content);
             }
-            parseInlineIfPresent(Quote->Content, LineStart,
-                                 LineScan.FirstDelim);
+            parseInlineIfPresent(Quote->Content, Ptr, LineScan.FirstDelim);
             SawBlankLine = false;
             Ptr = NextLine;
             continue;
@@ -1408,25 +1427,26 @@ public:
         }
         case '-':
         case '*':
+          if (auto Item = scanner::parseListItem(CurLine, Indent)) {
+            if (LLVM_LIKELY(Item->Content.size() < 2 || Item->Content[0] != C ||
+                            !scanner::parseThematicBreak(CurLine))) {
+              ListItemFlags Flags = Item->Flags;
+              if (SawBlankLine)
+                Flags |= LIF_Loose;
+              addListItem(Item->Content, Flags);
+              parseInlineIfPresent(Item->Content, Ptr, LineScan.FirstDelim);
+              SawBlankLine = false;
+              Ptr = NextLine;
+              continue;
+            }
+          }
+          [[fallthrough]];
         case '_': {
           if (scanner::parseThematicBreak(CurLine)) {
             addThematicBreak(Ptr);
             SawBlankLine = false;
             Ptr = NextLine;
             continue;
-          }
-          if (C != '_') {
-            if (auto Item = scanner::parseListItem(CurLine, Indent)) {
-              ListItemFlags Flags = Item->Flags;
-              if (SawBlankLine)
-                Flags |= LIF_Loose;
-              addListItem(Item->Content, Flags);
-              parseInlineIfPresent(Item->Content, LineStart,
-                                   LineScan.FirstDelim);
-              SawBlankLine = false;
-              Ptr = NextLine;
-              continue;
-            }
           }
           break;
         }
@@ -1446,7 +1466,7 @@ public:
             if (SawBlankLine)
               Flags |= LIF_Loose;
             addListItem(Item->Content, Flags);
-            parseInlineIfPresent(Item->Content, LineStart, LineScan.FirstDelim);
+            parseInlineIfPresent(Item->Content, Ptr, LineScan.FirstDelim);
             SawBlankLine = false;
             Ptr = NextLine;
             continue;
@@ -1467,20 +1487,9 @@ public:
       if (LLVM_UNLIKELY(Ptr < BufEnd &&
                         (*Ptr == '=' || (*Ptr == '-' && Ptr + 1 < BufEnd &&
                                          *(Ptr + 1) == '-')))) {
-        scanner::CombinedLineResult UnderScan =
-            scanner::scanLineCombined(Ptr, BufEnd);
-        StringRef SubLine(Ptr, UnderScan.LineEnd - Ptr);
-        if (auto SetextLevel = scanner::parseSetextUnderline(SubLine)) {
-          StringRef RawTitle(ParaStart, ParaEnd - ParaStart);
-          StringRef CleanTitle = scanner::trimWhitespace(RawTitle);
-          addHeading(CleanTitle, *SetextLevel);
-          if (ParaFirstDelim != StringRef::npos) {
-            size_t TrimOffset = CleanTitle.data() - ParaStart;
-            if (ParaFirstDelim >= TrimOffset &&
-                ParaFirstDelim - TrimOffset < CleanTitle.size())
-              parseInlineElements(CleanTitle, ParaFirstDelim - TrimOffset);
-          }
-          Ptr = UnderScan.NextLine;
+        if (const char *AfterSetext = tryParseSetextHeading(
+                Ptr, BufEnd, ParaStart, ParaEnd, ParaFirstDelim)) {
+          Ptr = AfterSetext;
           SawBlankLine = false;
           continue;
         }
@@ -1523,6 +1532,7 @@ inline Document parseMarkdown(StringRef Buffer) {
 } // namespace markdown
 } // namespace llvm
 
+#undef LLVM_MD_CODE_ALIGN
 #undef LLVM_MD_MUSTTAIL
 
 #endif // LLVM_MARKDOWN_MARKDOWN_H

@@ -635,6 +635,30 @@ TEST(MarkdownFunctionalTest, LeadingAndTrailingWhitespaceResilience) {
   EXPECT_EQ(Doc.getText(Doc[2].TextSpan), "Paragraph with spaces.");
 }
 
+TEST(MarkdownFunctionalTest, IndentedBlockInlineElementsAndUTF8) {
+  StringRef Input = "   # Heading `code`\n"
+                    "  - List *em* café\n"
+                    "  > Quote [link](https://llvm.org/)\n";
+  Document Doc = parseMarkdown(Input);
+
+  std::vector<std::string> Codes, Emphases, Links;
+  for (const auto &E : Doc.entries()) {
+    if (isa<Kind::Code>(E))
+      Codes.push_back(Doc.getText(E).str());
+    else if (isa<Kind::Emphasis>(E))
+      Emphases.push_back(Doc.getText(E).str());
+    else if (isa<Kind::Link>(E))
+      Links.push_back(Doc.getText(Doc.getLink(E).Url).str());
+  }
+
+  ASSERT_EQ(Codes.size(), 1u);
+  EXPECT_EQ(Codes[0], "code");
+  ASSERT_EQ(Emphases.size(), 1u);
+  EXPECT_EQ(Emphases[0], "em");
+  ASSERT_EQ(Links.size(), 1u);
+  EXPECT_EQ(Links[0], "https://llvm.org/");
+}
+
 //==============================================================================
 // Tier 7: Stress & Boundary Tests
 //==============================================================================

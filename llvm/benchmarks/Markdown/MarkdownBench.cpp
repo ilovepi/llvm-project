@@ -40,13 +40,14 @@ static void BM_MicroFindNewline(benchmark::State &State) {
   StringRef Ref(Buffer);
 
   for (auto _ : State) {
-    size_t Pos = 0;
+    const char *P = Ref.begin();
+    const char *End = Ref.end();
     size_t Count = 0;
-    while (Pos < Ref.size()) {
-      size_t Next = scanner::findNextNewline(Ref, Pos);
-      if (Next == StringRef::npos)
+    while (P < End) {
+      const char *Next = scanner::findNewline(P, End);
+      if (Next >= End)
         break;
-      Pos = Next + 1;
+      P = Next + 1;
       ++Count;
     }
     benchmark::DoNotOptimize(Count);
