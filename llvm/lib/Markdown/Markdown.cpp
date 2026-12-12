@@ -12,7 +12,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Markdown/Markdown.h"
-#include "llvm/ADT/StringExtras.h"
 
 namespace llvm {
 namespace markdown {

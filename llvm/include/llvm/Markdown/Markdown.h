@@ -21,10 +21,13 @@
 #ifndef LLVM_MARKDOWN_MARKDOWN_H
 #define LLVM_MARKDOWN_MARKDOWN_H
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/BitmaskEnum.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
@@ -1352,9 +1355,8 @@ public:
     SourceBase = Buffer.data();
     addSpanEntry(Kind::Document, Buffer);
 
-    const char *BufStart = Buffer.data();
-    const char *BufEnd = Buffer.data() + Buffer.size();
-    const char *Ptr = BufStart;
+    const char *Ptr = Buffer.data();
+    const char *BufEnd = Buffer.end();
     bool SawBlankLine = false;
 
     while (Ptr < BufEnd) {
