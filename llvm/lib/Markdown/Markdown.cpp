@@ -21,10 +21,11 @@ namespace scanner {
 
 const char *scanDelimBulk(const char *P, const char *End) {
   while (P + Block256::Size <= End) {
-    auto DelimBlock =
-        Block256::createMask(P, [](char C) { return IS_SPECIAL(C); });
-    if (LLVM_UNLIKELY(DelimBlock))
-      return P + DelimBlock.findFirstByte();
+    uint32_t Mask =
+        Block256::createMask(P, [](char C) { return IS_SPECIAL(C); })
+            .toBitmask();
+    if (LLVM_UNLIKELY(Mask))
+      return P + llvm::countr_zero(Mask);
     P += Block256::Size;
   }
   while (P < End && !isInlineDelim(*P))

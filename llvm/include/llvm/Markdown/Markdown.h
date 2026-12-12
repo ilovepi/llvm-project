@@ -119,6 +119,14 @@ struct alignas(BlockAlign) Block256 {
     return B;
   }
 
+  LLVM_ATTRIBUTE_ALWAYS_INLINE uint32_t toBitmask() const {
+    const uint8_t *Mask = reinterpret_cast<const uint8_t *>(Words.data());
+    uint32_t Bits = 0;
+    for (size_t Idx = 0; Idx < Size; ++Idx)
+      Bits |= static_cast<uint32_t>(Mask[Idx] != 0) << Idx;
+    return Bits;
+  }
+
   LLVM_ATTRIBUTE_ALWAYS_INLINE bool any() const {
     return ((Words[0] | Words[1]) | (Words[2] | Words[3])) != 0;
   }
@@ -303,8 +311,45 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE StringRef trimWhitespace(StringRef S) {
   return rtrimWhitespace(ltrimWhitespace(S));
 }
 
+/// Locates character \p C in [\p P, \p End) using 32-byte SIMD chunks.
+LLVM_ATTRIBUTE_ALWAYS_INLINE static const char *
+findCharBulk(const char *P, const char *End, char C) {
+  while (P + Block256::Size <= End) {
+    uint32_t Mask =
+        Block256::createMask(P, [C](char Ch) { return Ch == C; }).toBitmask();
+    if (LLVM_UNLIKELY(Mask))
+      return P + llvm::countr_zero(Mask);
+    P += Block256::Size;
+  }
+  while (P < End && *P != C)
+    ++P;
+  return P;
+}
+
 /// Scans delimiters in 32-byte SIMD chunks for buffers >= Block256::Size.
 const char *scanDelimBulk(const char *P, const char *End);
+
+/// Scans delimiters in [\p P, \p End) where [\p BufStart, \p End) is at least
+/// Block256::Size bytes, using an overlapping 32-byte read for the tail.
+LLVM_ATTRIBUTE_ALWAYS_INLINE static const char *
+scanDelimInBuffer(const char *BufStart, const char *P, const char *End) {
+  if (LLVM_UNLIKELY(P + Block256::Size <= End))
+    return scanDelimBulk(P, End);
+  if (LLVM_LIKELY(static_cast<size_t>(End - BufStart) >= Block256::Size)) {
+    const char *Tail = End - Block256::Size;
+    uint32_t Skip = static_cast<uint32_t>(P - Tail);
+    uint32_t Mask =
+        Block256::createMask(Tail, [](char C) { return IS_SPECIAL(C); })
+            .toBitmask() >>
+        Skip;
+    if (Mask)
+      return P + llvm::countr_zero(Mask);
+    return End;
+  }
+  while (P < End && !isInlineDelim(*P))
+    ++P;
+  return P;
+}
 
 /// Scans delimiters directly returning pointer using fast SIMD skipping.
 LLVM_ATTRIBUTE_ALWAYS_INLINE static const char *scanDelim(const char *P,
@@ -356,25 +401,20 @@ scanLineCombined(const char *LineStart, const char *BufEnd) {
 
   LLVM_MD_CODE_ALIGN(32)
   while (P + Block256::Size <= BufEnd) {
-    auto SpecialBlock =
-        Block256::createMask(P, [](char C) { return IS_SPECIAL_OR_NL(C); });
-    if (LLVM_UNLIKELY(SpecialBlock)) {
-      for (size_t I = 0; I < Block256::WordCount; ++I) {
-        uint64_t W = SpecialBlock.Words[I];
-        while (W) {
-          size_t MatchIdx = (I << 3) + (llvm::countr_zero(W) >> 3);
-          char MatchedChar = P[MatchIdx];
+    uint32_t Mask =
+        Block256::createMask(P, [](char C) { return IS_SPECIAL_OR_NL(C); })
+            .toBitmask();
+    if (LLVM_UNLIKELY(Mask)) {
+      do {
+        uint32_t MatchIdx = llvm::countr_zero(Mask);
+        if (P[MatchIdx] == '\n')
+          return advanceLine(P, LineStart, MatchIdx, FirstDelim);
 
-          if (MatchedChar == '\n') {
-            return advanceLine(P, LineStart, MatchIdx, FirstDelim);
-          }
+        if (FirstDelim == StringRef::npos)
+          FirstDelim = (P - LineStart) + MatchIdx;
 
-          if (FirstDelim == StringRef::npos)
-            FirstDelim = (P - LineStart) + MatchIdx;
-
-          W &= (W - 1);
-        }
-      }
+        Mask &= (Mask - 1);
+      } while (Mask);
     }
     P += Block256::Size;
   }
@@ -970,7 +1010,7 @@ private:
                             uint32_t BaseOffset, size_t Pos,
                             size_t ChunkStart) {
     if (Pos < Size) {
-      Pos = scanner::scanDelim(Data + Pos, Data + Size) - Data;
+      Pos = scanner::scanDelimInBuffer(Data, Data + Pos, Data + Size) - Data;
       if (Pos < Size) {
         LLVM_MD_MUSTTAIL return inlineDispatch(Self, Data, Size, BaseOffset,
                                                Pos, ChunkStart);
@@ -1247,7 +1287,7 @@ private:
     char FC = Fence.FenceChar;
 
     while (P < End) {
-      const char *FoundFence = scanner::findChar(P, End, FC);
+      const char *FoundFence = scanner::findCharBulk(P, End, FC);
       if (FoundFence >= End)
         break;
 
