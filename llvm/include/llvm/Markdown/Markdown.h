@@ -89,15 +89,6 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE const char *findChar(const char *P,
   return M ? M : End;
 }
 
-/// Locates character \p C in \p S.
-LLVM_ATTRIBUTE_ALWAYS_INLINE const char *findChar(StringRef S, char C) {
-  // TODO: We should be able to to do all of this with StringRef::find()
-  // auto Idx = S.find(C);
-  // return Idx == StringRef::npos ? S.end() : S.begin() + Idx;
-  const char *P = static_cast<const char *>(std::memchr(S.data(), C, S.size()));
-  return P ? P : S.end();
-}
-
 static constexpr uint8_t BlockAlign = 32;
 
 /// A 256-bit (32-byte) word block for fast SIMD operations.
@@ -127,31 +118,12 @@ struct alignas(BlockAlign) Block256 {
       Bits |= static_cast<uint32_t>(Mask[Idx] != 0) << Idx;
     return Bits;
   }
-
-  LLVM_ATTRIBUTE_ALWAYS_INLINE bool any() const {
-    return ((Words[0] | Words[1]) | (Words[2] | Words[3])) != 0;
-  }
-
-  LLVM_ATTRIBUTE_ALWAYS_INLINE explicit operator bool() const { return any(); }
-
-  LLVM_ATTRIBUTE_ALWAYS_INLINE size_t findFirstByte() const {
-    for (size_t I = 0; I < WordCount; ++I) {
-      if (Words[I])
-        return (I << 3) + (llvm::countr_zero(Words[I]) >> 3);
-    }
-    return 0;
-  }
 };
 
 /// Locates newline ('\n') in [\p P, \p End).
 LLVM_ATTRIBUTE_ALWAYS_INLINE const char *findNewline(const char *P,
                                                      const char *End) {
   return findChar(P, End, '\n');
-}
-
-/// Locates newline ('\n') in \p S.
-LLVM_ATTRIBUTE_ALWAYS_INLINE const char *findNewline(StringRef S) {
-  return findChar(S, '\n');
 }
 
 /// Character property flags for fast O(1) table lookups.
@@ -238,11 +210,6 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE constexpr bool isWhitespace(char C) {
   return any(getCharProp(C) & PropWhitespace);
 }
 
-/// Checks if character \p C is an ASCII punctuation character.
-LLVM_ATTRIBUTE_ALWAYS_INLINE constexpr bool isPunctuation(char C) {
-  return any(getCharProp(C) & PropPunctuation);
-}
-
 // FIXME: constexpr and always inlined conditions fail to optimize correctly,
 // and prevent vectorization in hot scanning code. We can use an API like macro
 // to achieve a similar result, despite being very unsatisfactory.
@@ -265,11 +232,6 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE constexpr bool canStartBlock(char C) {
   return any(getCharProp(C) & PropCanStartBlock);
 }
 
-/// Checks if character \p C is a newline character ('\n' or '\r').
-LLVM_ATTRIBUTE_ALWAYS_INLINE constexpr bool isNewline(char C) {
-  return any(getCharProp(C) & PropNewline);
-}
-
 /// Checks if character \p C can interrupt a running paragraph.
 LLVM_ATTRIBUTE_ALWAYS_INLINE constexpr bool canInterruptParagraph(char C) {
   return any(getCharProp(C) & PropInterruptsPara);
@@ -290,12 +252,6 @@ rtrimTrailingSpaces(const char *P, const char *End) {
   while (End > P && (*(End - 1) == ' ' || *(End - 1) == '\t'))
     --End;
   return End;
-}
-
-/// Trims trailing space and tab characters from \p S.
-LLVM_ATTRIBUTE_ALWAYS_INLINE StringRef rtrimTrailingSpaces(StringRef S) {
-  const char *End = rtrimTrailingSpaces(S.begin(), S.end());
-  return StringRef(S.begin(), End - S.begin());
 }
 
 /// Trims trailing ASCII whitespace from \p S.
@@ -360,11 +316,6 @@ LLVM_ATTRIBUTE_ALWAYS_INLINE static const char *scanDelim(const char *P,
   while (P < End && !isInlineDelim(*P))
     ++P;
   return P;
-}
-
-/// Scans delimiters directly returning pointer using fast SIMD skipping.
-LLVM_ATTRIBUTE_ALWAYS_INLINE static const char *scanDelim(StringRef S) {
-  return scanDelim(S.begin(), S.end());
 }
 
 /// Scans plaintext using 32-byte autovectorizable chunks.
@@ -438,12 +389,6 @@ scanLineCombined(const char *LineStart, const char *BufEnd) {
   }
 
   return CombinedLineResult{BufEnd, BufEnd, FirstDelim};
-}
-
-/// Combined single-pass scanner overload accepting StringRef.
-LLVM_ATTRIBUTE_ALWAYS_INLINE static CombinedLineResult
-scanLineCombined(StringRef Buffer) {
-  return scanLineCombined(Buffer.begin(), Buffer.end());
 }
 
 /// Information extracted from a parsed ATX heading line.
@@ -788,7 +733,6 @@ public:
 
   StringRef Source;
 
-public:
   Document() = default;
   explicit Document(StringRef Src) : Source(Src) {}
 
