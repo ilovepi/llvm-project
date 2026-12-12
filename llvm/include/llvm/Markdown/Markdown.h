@@ -26,6 +26,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <array>
@@ -1369,6 +1370,14 @@ private:
     return nullptr;
   }
 
+  LLVM_ATTRIBUTE_NOINLINE void reserveForInput(size_t BufSize) {
+    Doc.Entries.reserve(PowerOf2Ceil(BufSize / 48));
+    Doc.Headings.reserve(PowerOf2Ceil(BufSize / 512));
+    Doc.CodeBlocks.reserve(PowerOf2Ceil(BufSize / 1024));
+    Doc.ListItems.reserve(PowerOf2Ceil(BufSize / 256));
+    Doc.Links.reserve(PowerOf2Ceil(BufSize / 1024));
+  }
+
 public:
   Parser() = default;
 
@@ -1376,6 +1385,10 @@ public:
     Doc = Document(Buffer);
     if (Buffer.empty())
       return std::move(Doc);
+
+    // Pre-size vectors to powers of 2 for large inputs.
+    if (Buffer.size() >= 4096)
+      reserveForInput(Buffer.size());
 
     SourceBase = Buffer.data();
     addSpanEntry(Kind::Document, Buffer);
